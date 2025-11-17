@@ -12,6 +12,7 @@
 #include "Communications/SerialCommStream.h"
 
 #include "TimingUtils.h"
+#include "SafetyManager.h"
 #include <optional>
 // Timing variables
 unsigned long lastTime = 0;
@@ -26,6 +27,8 @@ bool pwmPresent = false;
 // Create a semaphore that weakens after 10s
 CommunicationSemaphore semaphore{10000};
 ICommStream *secondaryCommstream = &dummyComms;
+
+SafetyManager safetyManager{};
 
 void setup()
 {
@@ -49,6 +52,8 @@ void setup()
     }
     pinMode(LED_BUILTIN, OUTPUT);
     analogWrite(LED_BUILTIN, 0);
+
+    safetyManager.init(&imu);
 }
 
 uint8_t ledState = 0;
@@ -84,6 +89,7 @@ void loop()
     SerialComms.update();
     WifiComms.update();
     imu.update();
+    safetyManager.update();
 
     unsigned long time = millis();
     unsigned long deltaTimeMS = time - lastTime;
@@ -95,7 +101,7 @@ void loop()
     lastTime = time; // update the previous time step (do NOT modify!!)
 
     double deltaTimeS = deltaTimeMS * MS_TO_S; // Make an interval with seconds
-    if (pwmPresent)
+    if (pwmPresent && !safetyManager.isEmergencyStopActive())
     {
         for (auto &oscillator : oscillators)
             oscillator.update(deltaTimeS);
@@ -123,6 +129,10 @@ enum PacketInstructions
     SEND_IMU_DATA = 5,
 
     SESSION_END = 6,
+
+    MANUAL_EMERGENCY_STOP = 7,
+    MANUAL_EMERGENCY_CLEAR = 8,
+    GET_SAFETY_STATUS = 9,
 
     SEND_ALL_DATA = 69,
 };
@@ -203,6 +213,24 @@ void writeTo(ICommStream *commStream, byte data)
         return;
 
     commStream->write(data);
+}
+
+void writeSafetyStatusResponse(ICommStream *commStream, PacketInstructions instruction)
+{
+    if (commStream == nullptr)
+        return;
+
+    auto status = safetyManager.getStatus();
+
+    commStream->begin();
+    commStream->write(commHeader, 2);
+    commStream->write(static_cast<byte>(instruction));
+    commStream->write(static_cast<byte>(status.manualStopActive));
+    commStream->write(static_cast<byte>(status.automaticStopActive));
+    commStream->write(static_cast<byte>(status.emergencyStopActive));
+    commStream->write(static_cast<byte>(status.lastTriggerSource));
+    commStream->write(commFooter, 2);
+    commStream->end();
 }
 
 // Takes parses a received packet, which contain an instruction and optionally additional data
@@ -304,6 +332,26 @@ void packetHandler(char *packet, size_t packetSize, ICommStream *commStream)
         sessionStarted = false;
         announceIdentity(&SerialComms);
         WifiComms.PerformOnAllChannels(announceIdentity);
+        break;
+    }
+
+    case MANUAL_EMERGENCY_STOP:
+    {
+        safetyManager.triggerManualStop();
+        writeSafetyStatusResponse(commStream, MANUAL_EMERGENCY_STOP);
+        break;
+    }
+
+    case MANUAL_EMERGENCY_CLEAR:
+    {
+        safetyManager.clearManualStop();
+        writeSafetyStatusResponse(commStream, MANUAL_EMERGENCY_CLEAR);
+        break;
+    }
+
+    case GET_SAFETY_STATUS:
+    {
+        writeSafetyStatusResponse(commStream, GET_SAFETY_STATUS);
         break;
     }
     }
